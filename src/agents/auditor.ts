@@ -17,6 +17,7 @@ import type {
 } from "../auditor/types.js";
 import { saveCheckpoint } from "../db/checkpoints.js";
 import { withTransaction } from "../db/connection.js";
+import { ensureFreePlanMigrations } from "../db/migrations.js";
 import type { StructuredLogger } from "../logging/logger.js";
 import { OLLAMA_DEFAULT_PROVIDER_ID } from "../omega/provider.js";
 import type { ApprovalStatus, RiskLevel } from "../planner/types.js";
@@ -29,6 +30,7 @@ import {
   pollCeTaskUntilComplete,
   type SonarAnalysisResult,
   type SonarConfig,
+  type SonarPullRequestContext,
   type SonarScannerExecutor,
 } from "../sonar/client.js";
 import { redactString } from "../security/redact.js";
@@ -70,6 +72,7 @@ export interface SonarAuditOptions {
   readonly pollIntervalMs?: number;
   readonly pollTimeoutMs?: number;
   readonly scannerTimeoutSeconds?: number;
+  readonly pullRequest?: SonarPullRequestContext;
 }
 
 export interface RunAuditorParams {
@@ -236,12 +239,388 @@ function saveAuditStage(
   db.prepare(
     `INSERT INTO audit_checkpoints (run_id, task_id, commit_sha, stage, result_json, completed_at)
      VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(run_id, task_id, commit_sha, stage) DO NOTHING`
+     ON CONFLICT(run_id, task_id, commit_sha, stage) DO UPDATE SET
+       result_json = excluded.result_json,
+       completed_at = excluded.completed_at`
   ).run(runId, taskId, commitSha, stage, JSON.stringify(result), new Date().toISOString());
+}
+
+async function runSonarCheckForTask(params: {
+  db: DatabaseSync;
+  runId: string;
+  taskId: string;
+  branchName: string;
+  commitSha: string;
+  worktreePath: string;
+  timeoutSec: number;
+  secrets: readonly string[];
+  sonar: SonarAuditOptions;
+  pullRequest?: SonarPullRequestContext;
+}): Promise<SonarAnalysisResult> {
+  const sonarConfig = params.sonar.config ?? loadSonarConfig();
+  const sonarSecrets = [...params.secrets, sonarConfig.token];
+  const prContext = params.pullRequest ?? params.sonar.pullRequest;
+
+  const existingSonar = params.db
+    .prepare(
+      `SELECT ce_task_id, analysis_id, project_key, branch_name, pr_number, gate_status, conditions_json, checked_at
+       FROM sonar_analyses
+       WHERE run_id = ? AND task_id = ? AND commit_sha = ? AND project_key = ?`
+    )
+    .get(params.runId, params.taskId, params.commitSha, sonarConfig.projectKey) as
+    | {
+        ce_task_id: string;
+        analysis_id: string;
+        project_key: string;
+        branch_name: string;
+        pr_number: number | null;
+        gate_status: "OK" | "WARN" | "ERROR" | "NONE";
+        conditions_json: string;
+        checked_at: string;
+      }
+    | undefined;
+
+  if (existingSonar && (!prContext || existingSonar.pr_number === prContext.key)) {
+    return {
+      ceTaskId: existingSonar.ce_task_id,
+      analysisId: existingSonar.analysis_id,
+      projectKey: existingSonar.project_key,
+      branchName: existingSonar.branch_name,
+      prNumber: existingSonar.pr_number ?? undefined,
+      gateStatus: existingSonar.gate_status,
+      passed: existingSonar.gate_status === "OK",
+      conditions: JSON.parse(existingSonar.conditions_json),
+      checkedAt: existingSonar.checked_at,
+    };
+  }
+
+  let ceTaskId: string;
+  const cachedScanner = loadAuditStage<{ ceTaskId: string; prNumber?: number }>(
+    params.db,
+    params.runId,
+    params.taskId,
+    params.commitSha,
+    "SONAR_SCANNER_DONE"
+  );
+
+  const scannerMatchesContext =
+    cachedScanner !== null &&
+    (prContext
+      ? cachedScanner.prNumber === prContext.key
+      : cachedScanner.prNumber === undefined);
+
+  if (scannerMatchesContext) {
+    ceTaskId = cachedScanner.ceTaskId;
+  } else {
+    const scannerExec =
+      params.sonar.scannerExecutor ?? createDefaultSonarScannerExecutor();
+    const scannerArgs = buildSonarScannerArgs({
+      config: sonarConfig,
+      branchName: params.branchName,
+      commitSha: params.commitSha,
+      worktreePath: params.worktreePath,
+      pullRequest: prContext,
+    });
+    const scanOut = await scannerExec({
+      worktreePath: params.worktreePath,
+      args: scannerArgs,
+      env: { ...process.env, SONAR_TOKEN: sonarConfig.token },
+      timeoutSeconds: params.sonar.scannerTimeoutSeconds ?? params.timeoutSec,
+      secretsToRedact: sonarSecrets,
+    });
+
+    if (scanOut.timedOut || scanOut.exitCode !== 0) {
+      throw new Error(
+        scanOut.timedOut
+          ? "Sonar scanner timed out"
+          : `Sonar scanner failed with exitCode=${scanOut.exitCode}`
+      );
+    }
+    if (!scanOut.reportTaskPath || !fs.existsSync(scanOut.reportTaskPath)) {
+      throw new Error("Missing Sonar scanner report-task.txt");
+    }
+    const reportContent = fs.readFileSync(scanOut.reportTaskPath, "utf8");
+    const reportData = parseReportTaskFile(reportContent);
+    ceTaskId = reportData.ceTaskId;
+
+    saveAuditStage(
+      params.db,
+      params.runId,
+      params.taskId,
+      params.commitSha,
+      "SONAR_SCANNER_DONE",
+      { ceTaskId, prNumber: prContext?.key }
+    );
+  }
+
+  let sonarResult: SonarAnalysisResult;
+  const cachedGate = loadAuditStage<SonarAnalysisResult>(
+    params.db,
+    params.runId,
+    params.taskId,
+    params.commitSha,
+    "SONAR_GATE_CHECKED"
+  );
+
+  if (cachedGate && (!prContext || cachedGate.prNumber === prContext.key)) {
+    sonarResult = cachedGate;
+  } else {
+    const ceRes = await pollCeTaskUntilComplete({
+      config: sonarConfig,
+      ceTaskId,
+      fetchFn: params.sonar.fetchFn,
+      pollIntervalMs: params.sonar.pollIntervalMs,
+      pollTimeoutMs: params.sonar.pollTimeoutMs,
+      secretsToRedact: sonarSecrets,
+    });
+    const gateRes = await fetchQualityGateStatus({
+      config: sonarConfig,
+      analysisId: ceRes.analysisId,
+      fetchFn: params.sonar.fetchFn,
+      secretsToRedact: sonarSecrets,
+    });
+
+    const checkedAt = new Date().toISOString();
+    sonarResult = {
+      ceTaskId,
+      analysisId: ceRes.analysisId,
+      projectKey: sonarConfig.projectKey,
+      branchName: params.branchName,
+      prNumber: prContext?.key,
+      gateStatus: gateRes.gateStatus,
+      passed: gateRes.gateStatus === "OK",
+      conditions: gateRes.conditions,
+      checkedAt,
+    };
+
+    saveAuditStage(
+      params.db,
+      params.runId,
+      params.taskId,
+      params.commitSha,
+      "SONAR_GATE_CHECKED",
+      sonarResult
+    );
+  }
+
+  const gateId = `sg_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  const analysisRowId = `sa_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  withTransaction(params.db, () => {
+    params.db
+      .prepare(
+        `INSERT INTO sonar_analyses (
+           id, run_id, task_id, commit_sha, project_key, branch_name, pr_number,
+           ce_task_id, analysis_id, gate_status, conditions_json, checked_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id, task_id, commit_sha, project_key) DO UPDATE SET
+           pr_number = COALESCE(excluded.pr_number, sonar_analyses.pr_number),
+           ce_task_id = excluded.ce_task_id,
+           analysis_id = excluded.analysis_id,
+           gate_status = excluded.gate_status,
+           conditions_json = excluded.conditions_json,
+           checked_at = excluded.checked_at`
+      )
+      .run(
+        analysisRowId,
+        params.runId,
+        params.taskId,
+        params.commitSha,
+        sonarResult.projectKey,
+        sonarResult.branchName,
+        sonarResult.prNumber ?? null,
+        sonarResult.ceTaskId,
+        sonarResult.analysisId,
+        sonarResult.gateStatus,
+        JSON.stringify(sonarResult.conditions),
+        sonarResult.checkedAt
+      );
+
+    params.db
+      .prepare(
+        `INSERT INTO sonar_gates (id, task_id, ce_task_id, gate_status, conditions_json, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        gateId,
+        params.taskId,
+        sonarResult.ceTaskId,
+        sonarResult.gateStatus,
+        JSON.stringify(sonarResult.conditions),
+        sonarResult.checkedAt
+      );
+  });
+
+  return sonarResult;
+}
+
+export async function runLocalAudit(
+  params: Omit<RunAuditorParams, "sonar">
+): Promise<AuditorRunSummary> {
+  return runAuditor({ ...params, sonar: undefined });
+}
+
+export interface RunSonarPrAnalysisParams {
+  readonly db: DatabaseSync;
+  readonly runId: string;
+  readonly sonar: SonarAuditOptions;
+  readonly timeoutSeconds?: number;
+  readonly logger?: StructuredLogger;
+  readonly secretsToRedact?: readonly string[];
+}
+
+export async function runSonarPrAnalysis(
+  params: RunSonarPrAnalysisParams
+): Promise<{
+  readonly runId: string;
+  readonly results: readonly {
+    readonly taskId: string;
+    readonly prNumber: number;
+    readonly commitSha: string;
+    readonly passed: boolean;
+    readonly gateStatus: string;
+    readonly analysisId?: string;
+    readonly reason?: string;
+  }[];
+}> {
+  ensureAuditorSchema(params.db);
+  ensureFreePlanMigrations(params.db);
+  const secrets = [...(params.secretsToRedact ?? [])];
+  if (params.sonar.config?.token) {
+    secrets.push(params.sonar.config.token);
+  }
+  const timeoutSec = params.timeoutSeconds ?? 120;
+  const tasks = loadTasksForAudit(params.db, params.runId);
+  const results: Array<{
+    taskId: string;
+    prNumber: number;
+    commitSha: string;
+    passed: boolean;
+    gateStatus: string;
+    analysisId?: string;
+    reason?: string;
+  }> = [];
+
+  for (const task of tasks) {
+    const auditRow = params.db
+      .prepare(
+        `SELECT decision FROM audit_reports WHERE run_id = ? AND task_id = ? AND commit_sha = ?`
+      )
+      .get(params.runId, task.taskId, task.commitSha) as { decision: string } | undefined;
+
+    if (!auditRow || auditRow.decision !== "PASSED") {
+      results.push({
+        taskId: task.taskId,
+        prNumber: 0,
+        commitSha: task.commitSha,
+        passed: false,
+        gateStatus: "BLOCKED",
+        reason: `Local audit must be PASSED before Sonar PR analysis (found ${auditRow?.decision ?? "MISSING"})`,
+      });
+      continue;
+    }
+
+    const prRow = params.db
+      .prepare(`SELECT pr_number, head_sha FROM pull_requests WHERE task_id = ?`)
+      .get(task.taskId) as { pr_number: number; head_sha: string } | undefined;
+
+    if (!prRow || prRow.head_sha !== task.commitSha) {
+      results.push({
+        taskId: task.taskId,
+        prNumber: prRow?.pr_number ?? 0,
+        commitSha: task.commitSha,
+        passed: false,
+        gateStatus: "BLOCKED",
+        reason: "Draft PR with matching commitSha is required before Sonar PR analysis",
+      });
+      continue;
+    }
+
+    const cpRows = params.db
+      .prepare(
+        `SELECT state_json FROM checkpoints
+         WHERE task_id = ? AND step_name IN ('DRAFT_PR_CREATED', 'SONAR_PASSED', 'TESTS_PASSED', 'TIRION_DONE', 'BRANCH_CREATED')
+         ORDER BY id DESC`
+      )
+      .all(task.taskId) as Array<{ state_json: string }>;
+    let worktreePath = "";
+    for (const cpRow of cpRows) {
+      try {
+        const parsed = JSON.parse(cpRow.state_json) as { worktreePath?: string };
+        if (typeof parsed.worktreePath === "string" && parsed.worktreePath.length > 0) {
+          worktreePath = parsed.worktreePath;
+          break;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    try {
+      const sonarRes = await runSonarCheckForTask({
+        db: params.db,
+        runId: params.runId,
+        taskId: task.taskId,
+        branchName: task.branchName,
+        commitSha: task.commitSha,
+        worktreePath,
+        timeoutSec,
+        secrets,
+        sonar: params.sonar,
+        pullRequest: {
+          key: prRow.pr_number,
+          branch: task.branchName,
+          base: task.defaultBranch,
+        },
+      });
+
+      if (sonarRes.passed) {
+        saveCheckpoint(params.db, {
+          runId: params.runId,
+          taskId: task.taskId,
+          stepName: "SONAR_PASSED",
+          nextStatus: "VERIFYING",
+          lastCommitSha: task.commitSha,
+          state: {
+            worktreePath,
+            commitSha: task.commitSha,
+            prNumber: prRow.pr_number,
+            analysisId: sonarRes.analysisId,
+            gateStatus: sonarRes.gateStatus,
+          },
+          secretsToRedact: secrets,
+        });
+      }
+
+      results.push({
+        taskId: task.taskId,
+        prNumber: prRow.pr_number,
+        commitSha: task.commitSha,
+        passed: sonarRes.passed,
+        gateStatus: sonarRes.gateStatus,
+        analysisId: sonarRes.analysisId,
+      });
+    } catch (err) {
+      const reason = redactString(err instanceof Error ? err.message : String(err), secrets);
+      params.logger?.log("AUDITOR", "ERROR", `Sonar PR analysis failed for ${task.taskId}: ${reason}`, {
+        taskId: task.taskId,
+      });
+      results.push({
+        taskId: task.taskId,
+        prNumber: prRow.pr_number,
+        commitSha: task.commitSha,
+        passed: false,
+        gateStatus: "ERROR",
+        reason,
+      });
+    }
+  }
+
+  return { runId: params.runId, results };
 }
 
 export async function runAuditor(params: RunAuditorParams): Promise<AuditorRunSummary> {
   ensureAuditorSchema(params.db);
+  ensureFreePlanMigrations(params.db);
   const secrets = [...(params.secretsToRedact ?? [])];
   if (params.sonar?.config?.token) {
     secrets.push(params.sonar.config.token);
@@ -568,182 +947,17 @@ export async function runAuditor(params: RunAuditorParams): Promise<AuditorRunSu
     let sonarResult: SonarAnalysisResult | undefined;
     if (decision === "PASSED" && params.sonar) {
       try {
-        const sonarConfig = params.sonar.config ?? loadSonarConfig();
-        const sonarSecrets = [...secrets, sonarConfig.token];
-
-        const existingSonar = params.db
-          .prepare(
-            `SELECT ce_task_id, analysis_id, project_key, branch_name, gate_status, conditions_json, checked_at
-             FROM sonar_analyses
-             WHERE run_id = ? AND task_id = ? AND commit_sha = ? AND project_key = ?`
-          )
-          .get(params.runId, task.taskId, task.commitSha, sonarConfig.projectKey) as
-          | {
-              ce_task_id: string;
-              analysis_id: string;
-              project_key: string;
-              branch_name: string;
-              gate_status: "OK" | "WARN" | "ERROR" | "NONE";
-              conditions_json: string;
-              checked_at: string;
-            }
-          | undefined;
-
-        if (existingSonar) {
-          sonarResult = {
-            ceTaskId: existingSonar.ce_task_id,
-            analysisId: existingSonar.analysis_id,
-            projectKey: existingSonar.project_key,
-            branchName: existingSonar.branch_name,
-            gateStatus: existingSonar.gate_status,
-            passed: existingSonar.gate_status === "OK",
-            conditions: JSON.parse(existingSonar.conditions_json),
-            checkedAt: existingSonar.checked_at,
-          };
-        } else {
-          // 5a. Scanner execution (checkpointed)
-          let ceTaskId: string;
-          const cachedScanner = loadAuditStage<{ ceTaskId: string }>(
-            params.db,
-            params.runId,
-            task.taskId,
-            task.commitSha,
-            "SONAR_SCANNER_DONE"
-          );
-
-          if (cachedScanner) {
-            ceTaskId = cachedScanner.ceTaskId;
-          } else {
-            const scannerExec =
-              params.sonar.scannerExecutor ?? createDefaultSonarScannerExecutor();
-            const scannerArgs = buildSonarScannerArgs({
-              config: sonarConfig,
-              branchName: task.branchName,
-              commitSha: task.commitSha,
-              worktreePath,
-            });
-            const scanOut = await scannerExec({
-              worktreePath,
-              args: scannerArgs,
-              env: { ...process.env, SONAR_TOKEN: sonarConfig.token },
-              timeoutSeconds: params.sonar.scannerTimeoutSeconds ?? timeoutSec,
-              secretsToRedact: sonarSecrets,
-            });
-
-            if (scanOut.timedOut || scanOut.exitCode !== 0) {
-              throw new Error(
-                scanOut.timedOut
-                  ? "Sonar scanner timed out"
-                  : `Sonar scanner failed with exitCode=${scanOut.exitCode}`
-              );
-            }
-            if (!scanOut.reportTaskPath || !fs.existsSync(scanOut.reportTaskPath)) {
-              throw new Error("Missing Sonar scanner report-task.txt");
-            }
-            const reportContent = fs.readFileSync(scanOut.reportTaskPath, "utf8");
-            const reportData = parseReportTaskFile(reportContent);
-            ceTaskId = reportData.ceTaskId;
-
-            saveAuditStage(
-              params.db,
-              params.runId,
-              task.taskId,
-              task.commitSha,
-              "SONAR_SCANNER_DONE",
-              { ceTaskId }
-            );
-          }
-
-          // 5b. Poll CE task & fetch Quality Gate (checkpointed)
-          const cachedGate = loadAuditStage<SonarAnalysisResult>(
-            params.db,
-            params.runId,
-            task.taskId,
-            task.commitSha,
-            "SONAR_GATE_CHECKED"
-          );
-
-          if (cachedGate) {
-            sonarResult = cachedGate;
-          } else {
-            const ceRes = await pollCeTaskUntilComplete({
-              config: sonarConfig,
-              ceTaskId,
-              fetchFn: params.sonar.fetchFn,
-              pollIntervalMs: params.sonar.pollIntervalMs,
-              pollTimeoutMs: params.sonar.pollTimeoutMs,
-              secretsToRedact: sonarSecrets,
-            });
-            const gateRes = await fetchQualityGateStatus({
-              config: sonarConfig,
-              analysisId: ceRes.analysisId,
-              fetchFn: params.sonar.fetchFn,
-              secretsToRedact: sonarSecrets,
-            });
-
-            const checkedAt = new Date().toISOString();
-            sonarResult = {
-              ceTaskId,
-              analysisId: ceRes.analysisId,
-              projectKey: sonarConfig.projectKey,
-              branchName: task.branchName,
-              gateStatus: gateRes.gateStatus,
-              passed: gateRes.gateStatus === "OK",
-              conditions: gateRes.conditions,
-              checkedAt,
-            };
-
-            saveAuditStage(
-              params.db,
-              params.runId,
-              task.taskId,
-              task.commitSha,
-              "SONAR_GATE_CHECKED",
-              sonarResult
-            );
-          }
-
-          // Persist to sonar_analyses and Milestone 1 sonar_gates table
-          const gateId = `sg_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-          const analysisRowId = `sa_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-          withTransaction(params.db, () => {
-            params.db
-              .prepare(
-                `INSERT INTO sonar_analyses (
-                   id, run_id, task_id, commit_sha, project_key, branch_name,
-                   ce_task_id, analysis_id, gate_status, conditions_json, checked_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(run_id, task_id, commit_sha, project_key) DO NOTHING`
-              )
-              .run(
-                analysisRowId,
-                params.runId,
-                task.taskId,
-                task.commitSha,
-                sonarResult!.projectKey,
-                sonarResult!.branchName,
-                sonarResult!.ceTaskId,
-                sonarResult!.analysisId,
-                sonarResult!.gateStatus,
-                JSON.stringify(sonarResult!.conditions),
-                sonarResult!.checkedAt
-              );
-
-            params.db
-              .prepare(
-                `INSERT INTO sonar_gates (id, task_id, ce_task_id, gate_status, conditions_json, checked_at)
-                 VALUES (?, ?, ?, ?, ?, ?)`
-              )
-              .run(
-                gateId,
-                task.taskId,
-                sonarResult!.ceTaskId,
-                sonarResult!.gateStatus,
-                JSON.stringify(sonarResult!.conditions),
-                sonarResult!.checkedAt
-              );
-          });
-        }
+        sonarResult = await runSonarCheckForTask({
+          db: params.db,
+          runId: params.runId,
+          taskId: task.taskId,
+          branchName: task.branchName,
+          commitSha: task.commitSha,
+          worktreePath,
+          timeoutSec,
+          secrets,
+          sonar: params.sonar,
+        });
 
         if (!sonarResult.passed) {
           decision = "FAILED";

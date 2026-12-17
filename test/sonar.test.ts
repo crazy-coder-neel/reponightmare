@@ -17,6 +17,7 @@ import {
   loadEnvFileIfExists,
   loadSonarConfig,
   parseReportTaskFile,
+  resolveSonarSmokeTarget,
   type SonarConfig,
 } from "../src/sonar/client.js";
 
@@ -246,7 +247,9 @@ test("SonarQube Cloud: polling PENDING->IN_PROGRESS->SUCCESS and Quality Gate OK
     fs.writeFileSync(reportPath, "projectKey=my-org_repo\nceTaskId=ce_ok_1\n", "utf8");
 
     let ceCalls = 0;
-    const mockFetch: typeof fetch = async (input) => {
+    const mockFetch: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("User-Agent"), "RepoNightmare");
       const url = String(input);
       if (url.includes("/api/ce/task")) {
         ceCalls++;
@@ -413,10 +416,29 @@ test("SonarQube Cloud blocks publishing on ERROR gate, 401 auth error, timeout, 
     // 2. Invalid credentials (HTTP 401)
     const authErr = await runScenario("run_s_401", "tsk_s_401", {
       reportContent: "ceTaskId=ce_401\n",
-      fetchFn: async () => new Response("Unauthorized", { status: 401 }),
+      fetchFn: async () => new Response(`Unauthorized ${TEST_SONAR_CONFIG.token}`, { status: 401 }),
     });
     assert.equal(authErr.failed, 1);
+    const authErrReason = authErr.records[0]?.failureReasons.join(" ") ?? "";
+    assert.ok(authErrReason.includes("HTTP 401"), authErrReason);
+    assert.ok(authErrReason.includes("/api/ce/task"), authErrReason);
+    assert.ok(authErrReason.includes("Unauthorized"), authErrReason);
     assert.equal(JSON.stringify(authErr).includes(TEST_SONAR_CONFIG.token), false);
+
+    // 2b. Forbidden (HTTP 403) with secret and long body -> redacted and truncated to 300 chars
+    const longSuffix = "x".repeat(400);
+    const auth403 = await runScenario("run_s_403", "tsk_s_403", {
+      reportContent: "ceTaskId=ce_403\n",
+      fetchFn: async () =>
+        new Response(`Forbidden token=${TEST_SONAR_CONFIG.token} ${longSuffix}`, { status: 403 }),
+    });
+    assert.equal(auth403.failed, 1);
+    const auth403Reason = auth403.records[0]?.failureReasons.join(" ") ?? "";
+    assert.ok(auth403Reason.includes("HTTP 403"), auth403Reason);
+    assert.ok(auth403Reason.includes("/api/ce/task"), auth403Reason);
+    assert.ok(auth403Reason.includes("Forbidden"), auth403Reason);
+    assert.equal(auth403Reason.includes(TEST_SONAR_CONFIG.token), false);
+    assert.ok(auth403Reason.length < 450, `Expected truncated diagnostic, got ${auth403Reason.length}`);
 
     // 3. Polling timeout
     const timeoutErr = await runScenario("run_s_to", "tsk_s_to", {
@@ -486,4 +508,85 @@ test("local Auditor failure skips SonarQube analysis completely", async () => {
     fs.rmSync(wtBase, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
+});
+
+test("resolveSonarSmokeTarget enforces Free-plan PR analysis on non-main branches", () => {
+  // 1. Main branch runs main_branch mode
+  const mainTarget = resolveSonarSmokeTarget({ branchName: "main", env: {} });
+  assert.deepEqual(mainTarget, { mode: "main_branch", branchName: "main" });
+
+  // 2. Non-main branch without SONAR_PR_KEY returns pr_required instead of inventing a PR or running branch analysis
+  const prRequired = resolveSonarSmokeTarget({
+    branchName: "feat/free-plan-pr-workflow",
+    env: {},
+  });
+  assert.equal(prRequired.mode, "pr_required");
+  if (prRequired.mode === "pr_required") {
+    assert.equal(prRequired.branchName, "feat/free-plan-pr-workflow");
+    assert.equal(prRequired.baseBranch, "main");
+    assert.ok(prRequired.reason.includes("SONAR_PR_KEY"));
+  }
+
+  // 3. Explicit SONAR_PR_KEY selects pull_request mode and omits sonar.branch.name
+  const prTarget = resolveSonarSmokeTarget({
+    branchName: "feat/free-plan-pr-workflow",
+    env: { SONAR_PR_KEY: "42" },
+  });
+  assert.deepEqual(prTarget, {
+    mode: "pull_request",
+    pullRequest: {
+      key: 42,
+      branch: "feat/free-plan-pr-workflow",
+      base: "main",
+    },
+  });
+  if (prTarget.mode === "pull_request") {
+    const args = buildSonarScannerArgs({
+      config: TEST_SONAR_CONFIG,
+      branchName: prTarget.pullRequest.branch,
+      commitSha: "abc123",
+      worktreePath: "/tmp/nonexistent",
+      pullRequest: prTarget.pullRequest,
+    });
+    assert.ok(args.includes("-Dsonar.pullrequest.key=42"));
+    assert.ok(args.includes("-Dsonar.pullrequest.branch=feat/free-plan-pr-workflow"));
+    assert.ok(args.includes("-Dsonar.pullrequest.base=main"));
+    assert.equal(args.some((a) => a.startsWith("-Dsonar.branch.name=")), false);
+  }
+
+  // 4. Custom SONAR_PR_BRANCH and SONAR_PR_BASE
+  const customTarget = resolveSonarSmokeTarget({
+    branchName: "HEAD",
+    env: {
+      SONAR_PR_KEY: "77",
+      SONAR_PR_BRANCH: "reponightmare/run1/task1",
+      SONAR_PR_BASE: "develop",
+    },
+  });
+  assert.deepEqual(customTarget, {
+    mode: "pull_request",
+    pullRequest: {
+      key: 77,
+      branch: "reponightmare/run1/task1",
+      base: "develop",
+    },
+  });
+
+  // 5. Rejects invalid PR key, detached HEAD without branch, and branch === base
+  assert.throws(
+    () => resolveSonarSmokeTarget({ branchName: "feat/x", env: { SONAR_PR_KEY: "abc" } }),
+    /SONAR_PR_KEY/
+  );
+  assert.throws(
+    () => resolveSonarSmokeTarget({ branchName: "feat/x", env: { SONAR_PR_KEY: "0" } }),
+    /SONAR_PR_KEY/
+  );
+  assert.throws(
+    () => resolveSonarSmokeTarget({ branchName: "HEAD", env: { SONAR_PR_KEY: "12" } }),
+    /SONAR_PR_BRANCH/
+  );
+  assert.throws(
+    () => resolveSonarSmokeTarget({ branchName: "main", env: { SONAR_PR_KEY: "12" } }),
+    /must differ from base branch/
+  );
 });

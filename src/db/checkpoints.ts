@@ -16,6 +16,7 @@ export type StepName =
   | "BRANCH_CREATED"
   | "TIRION_DONE"
   | "TESTS_PASSED"
+  | "DRAFT_PR_CREATED"
   | "SONAR_PASSED"
   | "PR_OPENED";
 

@@ -9,6 +9,8 @@ export interface GitHubConfig {
 export interface PullRequestInfo {
   readonly prNumber: number;
   readonly prUrl: string;
+  readonly nodeId?: string;
+  readonly isDraft: boolean;
   readonly branchName: string;
   readonly baseBranch: string;
   readonly headSha: string;
@@ -19,7 +21,7 @@ export interface PullRequestInfo {
 export interface PublishTaskOutcome {
   readonly taskId: string;
   readonly branchName: string;
-  readonly status: "PR_OPENED" | "BLOCKED" | "RESUMED" | "FAILED";
+  readonly status: "DRAFT_PR_CREATED" | "PR_OPENED" | "BLOCKED" | "RESUMED" | "FAILED";
   readonly prNumber?: number;
   readonly prUrl?: string;
   readonly headSha?: string;

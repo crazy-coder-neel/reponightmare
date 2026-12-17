@@ -11,6 +11,7 @@ import {
   loadSonarConfig,
   parseReportTaskFile,
   pollCeTaskUntilComplete,
+  resolveSonarSmokeTarget,
 } from "../src/sonar/client.js";
 
 function findSonarScanner(): string | null {
@@ -35,16 +36,23 @@ async function main(): Promise<void> {
   const repoPath = process.cwd();
   const headSha = runGitCommand(repoPath, ["rev-parse", "HEAD"]);
   const branchName = runGitCommand(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const target = resolveSonarSmokeTarget({ branchName });
+
+  if (target.mode === "pr_required") {
+    console.log(`SKIP: ${target.reason}`);
+    return;
+  }
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "rn-sonar-live-"));
   try {
     const exec = createDefaultSonarScannerExecutor(scannerBin);
     const args = buildSonarScannerArgs({
       config,
-      branchName,
+      branchName: target.mode === "pull_request" ? target.pullRequest.branch : target.branchName,
       commitSha: headSha,
       worktreePath: repoPath,
       workingDir: workDir,
+      pullRequest: target.mode === "pull_request" ? target.pullRequest : undefined,
     });
 
     const scanRes = await exec({
@@ -71,8 +79,12 @@ async function main(): Promise<void> {
       secretsToRedact: [config.token],
     });
 
+    const modeLabel =
+      target.mode === "pull_request"
+        ? `pr#${target.pullRequest.key}`
+        : `branch:${target.branchName}`;
     console.log(
-      `PASS: SonarQube Cloud project=${config.projectKey} analysisId=${ce.analysisId} gate=${gate.gateStatus}`
+      `PASS: SonarQube Cloud project=${config.projectKey} mode=${modeLabel} analysisId=${ce.analysisId} gate=${gate.gateStatus}`
     );
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
