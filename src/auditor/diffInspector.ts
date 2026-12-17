@@ -20,6 +20,34 @@ const SUSPICIOUS_PATH_PATTERNS: readonly RegExp[] = [
   /\.(?:pem|key|p12|pfx)$/i,
 ];
 
+const CRITICAL_CONFIG_FILES = new Set<string>([
+  "package.json",
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "tsconfig.json",
+  ".gitignore",
+  "sonar-project.properties",
+]);
+
+function isTestFilePath(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return (
+    lower.startsWith("test/") ||
+    lower.startsWith("tests/") ||
+    lower.includes("/test/") ||
+    lower.includes("/tests/") ||
+    lower.includes("/__tests__/") ||
+    /\.(?:test|spec)\.[^/]+$/i.test(lower)
+  );
+}
+
+function isCriticalConfigPath(filePath: string): boolean {
+  return (
+    CRITICAL_CONFIG_FILES.has(filePath) ||
+    filePath.startsWith(".github/workflows/")
+  );
+}
+
 const CONFLICT_MARKER_RE = /^(?:\+)(?:<{7}\s|={7}$|>{7}\s)/;
 
 export function inspectWorktreeDiff(params: {
@@ -29,6 +57,7 @@ export function inspectWorktreeDiff(params: {
   baselineSha: string;
   expectedCommitSha: string;
   allowedFiles?: readonly string[];
+  allowDestructiveRefactor?: boolean;
   secretsToRedact?: readonly string[];
 }): DiffSummary {
   const secrets = params.secretsToRedact ?? [];
@@ -79,6 +108,9 @@ export function inspectWorktreeDiff(params: {
   const changedFiles: ChangedFileEntry[] = [];
   const outOfScopeFiles: string[] = [];
   const suspiciousFiles: string[] = [];
+  const destructiveChanges: string[] = [];
+  const renamedOldToNew = new Map<string, string>();
+  const renamedNewPaths = new Set<string>();
 
   const allowedSet =
     params.allowedFiles && params.allowedFiles.length > 0
@@ -120,9 +152,99 @@ export function inspectWorktreeDiff(params: {
         issues.push(`Suspicious file modification: ${filePath}`);
       }
 
+      if (status.startsWith("D") && isCriticalConfigPath(filePath)) {
+        const msg = `Deleted critical configuration file: ${filePath}`;
+        destructiveChanges.push(msg);
+        issues.push(msg);
+      } else if (status.startsWith("D") && isTestFilePath(filePath) && !params.allowDestructiveRefactor) {
+        const msg = `Deleted test file: ${filePath}`;
+        destructiveChanges.push(msg);
+        issues.push(msg);
+      } else if (status.startsWith("R") && parts.length >= 3) {
+        const oldPath = (parts[1] ?? "").trim().replace(/\\/g, "/");
+        if (oldPath && oldPath !== filePath) {
+          renamedOldToNew.set(oldPath, filePath);
+          renamedNewPaths.add(filePath);
+          if (oldPath.startsWith("../") || path.isAbsolute(oldPath)) {
+            outOfScopeFiles.push(oldPath);
+            issues.push(`Path outside repository boundary: ${oldPath}`);
+          }
+          if (isCriticalConfigPath(oldPath)) {
+            const msg = `Renamed critical configuration file: ${oldPath} -> ${filePath}`;
+            destructiveChanges.push(msg);
+            issues.push(msg);
+          } else if (
+            isTestFilePath(oldPath) &&
+            !isTestFilePath(filePath) &&
+            !params.allowDestructiveRefactor
+          ) {
+            const msg = `Renamed test file out of test structure: ${oldPath} -> ${filePath}`;
+            destructiveChanges.push(msg);
+            issues.push(msg);
+          }
+          if (allowedSet && !allowedSet.has(oldPath) && !allowedSet.has(".")) {
+            outOfScopeFiles.push(oldPath);
+            issues.push(`Out-of-scope file modified: ${oldPath}`);
+          }
+        }
+      }
+
       if (allowedSet && !allowedSet.has(filePath) && !allowedSet.has(".")) {
         outOfScopeFiles.push(filePath);
         issues.push(`Out-of-scope file modified: ${filePath}`);
+      }
+    }
+  }
+
+  // Inspect per-file numstat for wholesale truncation / large unexplained deletions
+  if (!params.allowDestructiveRefactor) {
+    const numstatRaw = runGitCommand(realWorktree, [
+      "diff",
+      "--numstat",
+      "--no-renames",
+      `${params.baselineSha}..${actualSha}`,
+    ]);
+    if (numstatRaw.length > 0) {
+      const numstatByPath = new Map<string, { added: number; deleted: number }>();
+      for (const line of numstatRaw.split(/\r?\n/)) {
+        const parts = line.split("\t");
+        if (parts.length < 3) continue;
+        const added = Number(parts[0]);
+        const deleted = Number(parts[1]);
+        const filePath = (parts[2] ?? "").trim().replace(/\\/g, "/");
+        if (!filePath || !Number.isFinite(added) || !Number.isFinite(deleted)) continue;
+        numstatByPath.set(filePath, { added, deleted });
+      }
+
+      for (const [filePath, stat] of numstatByPath.entries()) {
+        if (renamedNewPaths.has(filePath)) continue;
+
+        const renameTarget = renamedOldToNew.get(filePath);
+        const added = renameTarget ? (numstatByPath.get(renameTarget)?.added ?? 0) : stat.added;
+        const deleted = stat.deleted;
+        const displayPath = renameTarget ? `${filePath} -> ${renameTarget}` : filePath;
+
+        if ((isTestFilePath(filePath) || (renameTarget && isTestFilePath(renameTarget))) && deleted >= 30 && deleted > added * 3) {
+          const msg = `Destructive test deletion in ${displayPath} (-${deleted}/+${added} lines)`;
+          destructiveChanges.push(msg);
+          issues.push(msg);
+          continue;
+        }
+
+        if (deleted >= 50 && (added === 0 || deleted > added * 3)) {
+          let baselineLines = 0;
+          try {
+            const prevContent = runGitCommand(realWorktree, ["show", `${params.baselineSha}:${filePath}`]);
+            baselineLines = prevContent.length === 0 ? 0 : prevContent.split(/\r?\n/).length;
+          } catch {
+            baselineLines = 0;
+          }
+          if (added === 0 || (baselineLines >= 50 && (deleted - added) / baselineLines >= 0.7)) {
+            const msg = `Wholesale truncation or large unexplained deletion in ${displayPath} (-${deleted}/+${added} lines)`;
+            destructiveChanges.push(msg);
+            issues.push(msg);
+          }
+        }
       }
     }
   }
@@ -176,6 +298,7 @@ export function inspectWorktreeDiff(params: {
     whitespaceErrorsDetected,
     outOfScopeFiles,
     suspiciousFiles,
+    destructiveChanges,
     issues: issues.map((i) => redactString(i, secrets)),
   };
 }

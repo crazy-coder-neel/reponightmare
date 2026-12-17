@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { agent, runAgent } from "@future-agi/omega-core";
@@ -7,6 +8,10 @@ import type { ModelProvider, OmegaAgent } from "@future-agi/omega-core";
 import { runSafeCommand, type CommandSpec } from "../auditor/commandRunner.js";
 import { inspectWorktreeDiff } from "../auditor/diffInspector.js";
 import { ensureAuditorSchema } from "../auditor/schema.js";
+import {
+  provisionWorktreeDependencies,
+  type DependencyInstallExecutor,
+} from "../engineer/dependencyCache.js";
 import type {
   AuditDecision,
   AuditRecord,
@@ -81,6 +86,10 @@ export interface RunAuditorParams {
   readonly approvedHighRiskTaskIds?: ReadonlySet<string>;
   readonly commands?: AuditCommandsConfig;
   readonly enforceAllowedFiles?: boolean;
+  readonly allowDestructiveRefactor?: boolean;
+  readonly depsCacheDir?: string;
+  readonly dependencyInstaller?: DependencyInstallExecutor;
+  readonly allowLifecycleScripts?: boolean;
   readonly commandTimeoutSeconds?: number;
   readonly llmTimeoutMs?: number;
   readonly provider?: ModelProvider;
@@ -809,6 +818,13 @@ export async function runAuditor(params: RunAuditorParams): Promise<AuditorRunSu
         const allowedFiles = params.enforceAllowedFiles
           ? resolveAllowedFiles(params.db, task.findingIds)
           : undefined;
+        if (params.enforceAllowedFiles && (!allowedFiles || allowedFiles.length === 0)) {
+          failureReasons.push("Cannot establish allowed files for task scope");
+        }
+        const effectiveAllowDestructiveRefactor =
+          Boolean(params.allowDestructiveRefactor) &&
+          task.riskLevel === "HIGH" &&
+          approvedHigh.has(task.taskId);
         diffSummary = inspectWorktreeDiff({
           worktreePath,
           branchName: task.branchName,
@@ -816,8 +832,17 @@ export async function runAuditor(params: RunAuditorParams): Promise<AuditorRunSu
           baselineSha: task.baselineSha,
           expectedCommitSha: task.commitSha,
           allowedFiles,
+          allowDestructiveRefactor: effectiveAllowDestructiveRefactor,
           secretsToRedact: secrets,
         });
+        if (params.enforceAllowedFiles && (!allowedFiles || allowedFiles.length === 0)) {
+          const allChanged = diffSummary.changedFiles.map((f) => f.path);
+          diffSummary = {
+            ...diffSummary,
+            outOfScopeFiles: allChanged.length > 0 ? allChanged : ["<unknown-scope>"],
+            issues: [...diffSummary.issues, "Cannot establish allowed files for task scope"],
+          };
+        }
         saveAuditStage(
           params.db,
           params.runId,
@@ -869,6 +894,10 @@ export async function runAuditor(params: RunAuditorParams): Promise<AuditorRunSu
     if (diffSummary.whitespaceErrorsDetected) {
       failureReasons.push("Git diff --check reported whitespace/conflict errors");
     }
+    const destructiveChanges = diffSummary.destructiveChanges ?? [];
+    for (const d of destructiveChanges) {
+      failureReasons.push(d);
+    }
 
     // Stage 2–4: Build, Typecheck, Tests (each checkpointed individually)
     const cmds = resolveCommands(worktreePath, params.commands);
@@ -878,8 +907,35 @@ export async function runAuditor(params: RunAuditorParams): Promise<AuditorRunSu
       { stage: "TESTS_CHECKED", name: "tests", cmd: cmds.test },
     ];
 
+    let dependencyProvisionFailed = false;
+    const hasCommandsToRun = stageList.some((s) => s.cmd !== null);
+    if (hasCommandsToRun && fs.existsSync(path.join(worktreePath, "package.json"))) {
+      try {
+        const prov = await provisionWorktreeDependencies({
+          worktreePath,
+          cacheBaseDir:
+            params.depsCacheDir ?? path.join(os.tmpdir(), "reponightmare-deps-cache"),
+          installExecutor: params.dependencyInstaller,
+          timeoutSeconds: timeoutSec,
+          secretsToRedact: secrets,
+          allowLifecycleScripts: params.allowLifecycleScripts,
+        });
+        if (prov.status === "MISSING_LOCKFILE") {
+          dependencyProvisionFailed = true;
+          failureReasons.push(
+            "Missing package-lock.json or npm-shrinkwrap.json in isolated worktree; cannot provision dependencies safely"
+          );
+        }
+      } catch (err) {
+        dependencyProvisionFailed = true;
+        failureReasons.push(
+          redactString(err instanceof Error ? err.message : String(err), secrets)
+        );
+      }
+    }
+
     for (const item of stageList) {
-      if (!item.cmd) continue;
+      if (!item.cmd || dependencyProvisionFailed) continue;
       const cached = loadAuditStage<VerificationCheckResult>(
         params.db,
         params.runId,
@@ -923,9 +979,18 @@ export async function runAuditor(params: RunAuditorParams): Promise<AuditorRunSu
     let decision: AuditDecision;
     let nextTaskStatus: "VERIFYING" | "FAILED" | "BLOCKED";
 
+    const hasDeletedCritical = destructiveChanges.some(
+      (d) =>
+        d.startsWith("Deleted critical configuration file") ||
+        d.startsWith("Deleted test file") ||
+        d.startsWith("Renamed critical configuration file") ||
+        d.startsWith("Renamed test file")
+    );
     if (
       diffSummary.secretLeaksDetected ||
       diffSummary.conflictMarkersDetected ||
+      hasDeletedCritical ||
+      dependencyProvisionFailed ||
       anyCheckFailed
     ) {
       decision = "FAILED";
@@ -934,7 +999,8 @@ export async function runAuditor(params: RunAuditorParams): Promise<AuditorRunSu
       diffSummary.dirtyWorktree ||
       diffSummary.outOfScopeFiles.length > 0 ||
       diffSummary.suspiciousFiles.length > 0 ||
-      diffSummary.whitespaceErrorsDetected
+      diffSummary.whitespaceErrorsDetected ||
+      destructiveChanges.length > 0
     ) {
       decision = "NEEDS_HUMAN_REVIEW";
       nextTaskStatus = "BLOCKED";

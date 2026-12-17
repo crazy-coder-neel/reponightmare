@@ -25,6 +25,7 @@ export interface DiffSummary {
   readonly whitespaceErrorsDetected: boolean;
   readonly outOfScopeFiles: readonly string[];
   readonly suspiciousFiles: readonly string[];
+  readonly destructiveChanges?: readonly string[];
   readonly issues: readonly string[];
 }
 
