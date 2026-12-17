@@ -265,12 +265,16 @@ async function fetchSonarJson(params: {
     headers: {
       Authorization: makeSonarAuthHeader(params.token),
       Accept: "application/json",
+      "User-Agent": "RepoNightmare",
     },
     signal: AbortSignal.timeout(params.timeoutMs),
   });
 
   if (res.status === 401 || res.status === 403) {
-    throw new Error(`SonarQube authentication failed (HTTP ${res.status})`);
+    const body = redactString(await res.text(), params.secretsToRedact).slice(0, 300);
+    throw new Error(
+      `SonarQube authentication failed (HTTP ${res.status}) at ${params.url}: ${body}`
+    );
   }
   if (!res.ok) {
     const body = redactString(await res.text(), params.secretsToRedact).slice(0, 300);
