@@ -748,3 +748,226 @@ test("cached Sonar checkpoint with missing or different prNumber is not reused f
     fs.rmSync(bareRemote, { recursive: true, force: true });
   }
 });
+
+test("publishDraftPullRequests enforces gates, resumes from DB, redacts errors, and checks default branch", async () => {
+  const { repoDir, bareRemote } = initRepoWithRemote();
+  const wtBase = fs.mkdtempSync(path.join(os.tmpdir(), "rn-fp-gates-wt-"));
+  const db = openAppDatabase(":memory:");
+
+  try {
+    const baselineSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    const setupTask = async (runId: string, taskId: string, runAudit = true) => {
+      createRun(db, {
+        id: runId,
+        repoOwner: "test-org",
+        repoName: "test-repo",
+        defaultBranch: "main",
+        baselineSha,
+        startedAt: "2026-12-17T00:00:00.000Z",
+        deadlineAt: "2026-12-17T06:00:00.000Z",
+      });
+      recordIssueAndTask(db, {
+        issueId: `iss_${taskId}`,
+        taskId,
+        runId,
+        fingerprint: `fp_${taskId}`,
+        source: "STATIC_AUDIT",
+        severity: "MINOR",
+        title: "Fix TODO",
+        details: { file: "src/app.ts", line: 1, category: "TODO_FIXME", explanation: "t" },
+        priorityScore: 30,
+        branchName: `reponightmare/${runId}/${taskId}`,
+      });
+      await runPlanner({ db, runId });
+      const eng = await runEngineer({
+        db,
+        runId,
+        repoPath: repoDir,
+        worktreeBaseDir: wtBase,
+        executor: async ({ worktreePath }) => {
+          fs.writeFileSync(path.join(worktreePath, "src", "app.ts"), "export const v = 4;\n", "utf8");
+          return { exitCode: 0, stdout: "{}", stderr: "", durationMs: 5, timedOut: false };
+        },
+      });
+      if (runAudit) {
+        await runLocalAudit({
+          db,
+          runId,
+          commands: { build: null, typecheck: null, test: null },
+        });
+      }
+      return {
+        worktreePath: eng.executed[0]?.worktreePath ?? "",
+        commitSha: eng.executed[0]?.commitSha ?? "",
+      };
+    };
+
+    const baseFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/repos/test-org/test-repo")) {
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      }
+      if (url.includes("/pulls?")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    // 1. Default-branch mismatch throws before processing tasks
+    await assert.rejects(
+      () =>
+        publishDraftPullRequests({
+          db,
+          runId: "run_unused",
+          githubConfig: GH_CFG,
+          fetchFn: async () =>
+            new Response(JSON.stringify({ default_branch: "develop" }), { status: 200 }),
+        }),
+      /does not match GitHub default branch/
+    );
+
+    // 2. Unapproved HIGH-risk task is blocked
+    await setupTask("run_dr_hr", "tsk_dr_hr");
+    db.prepare(
+      "UPDATE task_plans SET risk_level = 'HIGH', approval_status = 'HUMAN_APPROVAL_REQUIRED' WHERE task_id = 'tsk_dr_hr'"
+    ).run();
+    const hrRes = await publishDraftPullRequests({
+      db,
+      runId: "run_dr_hr",
+      githubConfig: GH_CFG,
+      pushExecutor: () => {},
+      fetchFn: baseFetch,
+    });
+    assert.equal(hrRes.blocked, 1);
+    assert.ok(hrRes.outcomes[0]?.reason?.includes("HIGH-risk"));
+
+    // 3. Missing and FAILED local audit reports block Draft PR creation
+    await setupTask("run_dr_noaud", "tsk_dr_noaud", false);
+    db.prepare("UPDATE tasks SET status = 'VERIFYING' WHERE id = 'tsk_dr_noaud'").run();
+    const noAudRes = await publishDraftPullRequests({
+      db,
+      runId: "run_dr_noaud",
+      githubConfig: GH_CFG,
+      pushExecutor: () => {},
+      fetchFn: baseFetch,
+    });
+    assert.equal(noAudRes.blocked, 1);
+    assert.ok(noAudRes.outcomes[0]?.reason?.includes("MISSING"));
+
+    await setupTask("run_dr_faud", "tsk_dr_faud");
+    db.prepare("UPDATE audit_reports SET decision = 'FAILED' WHERE task_id = 'tsk_dr_faud'").run();
+    const fAudRes = await publishDraftPullRequests({
+      db,
+      runId: "run_dr_faud",
+      githubConfig: GH_CFG,
+      pushExecutor: () => {},
+      fetchFn: baseFetch,
+    });
+    assert.equal(fAudRes.blocked, 1);
+    assert.ok(fAudRes.outcomes[0]?.reason?.includes("FAILED"));
+
+    // 4. Missing commit SHA is blocked
+    await setupTask("run_dr_nosha", "tsk_dr_nosha");
+    db.prepare("UPDATE tasks SET last_commit_sha = NULL WHERE id = 'tsk_dr_nosha'").run();
+    const noShaRes = await publishDraftPullRequests({
+      db,
+      runId: "run_dr_nosha",
+      githubConfig: GH_CFG,
+      pushExecutor: () => {},
+      fetchFn: baseFetch,
+    });
+    assert.equal(noShaRes.blocked, 1);
+    assert.ok(noShaRes.outcomes[0]?.reason?.includes("Missing Engineer commit SHA"));
+
+    // 5. Worktree HEAD SHA mismatch is blocked
+    const { worktreePath: wtMis } = await setupTask("run_dr_wtmis", "tsk_dr_wtmis");
+    fs.writeFileSync(path.join(wtMis, "src", "app.ts"), "export const v = 99;\n", "utf8");
+    execFileSync("git", ["-C", wtMis, "add", "-A"]);
+    execFileSync("git", ["-C", wtMis, "commit", "-m", "extra commit"], { stdio: "ignore" });
+    const wtMisRes = await publishDraftPullRequests({
+      db,
+      runId: "run_dr_wtmis",
+      githubConfig: GH_CFG,
+      pushExecutor: () => {},
+      fetchFn: baseFetch,
+    });
+    assert.equal(wtMisRes.blocked, 1);
+    assert.ok(wtMisRes.outcomes[0]?.reason?.includes("Commit SHA mismatch"));
+
+    // 6. Existing pull_requests DB row resumes without pushing or calling POST /pulls
+    const { commitSha: shaResume } = await setupTask("run_dr_res", "tsk_dr_res");
+    db.prepare(
+      `INSERT INTO pull_requests (id, task_id, pr_number, pr_url, branch_name, head_sha, is_draft, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      "pr_existing_1",
+      "tsk_dr_res",
+      88,
+      "https://github.com/test-org/test-repo/pull/88",
+      "reponightmare/run_dr_res/tsk_dr_res",
+      shaResume,
+      1,
+      "2026-12-17T00:00:00.000Z"
+    );
+    let pushCalls = 0;
+    const resumeRes = await publishDraftPullRequests({
+      db,
+      runId: "run_dr_res",
+      githubConfig: GH_CFG,
+      pushExecutor: () => {
+        pushCalls++;
+      },
+      fetchFn: baseFetch,
+    });
+    assert.equal(resumeRes.resumed, 1);
+    assert.equal(resumeRes.published, 0);
+    assert.equal(resumeRes.outcomes[0]?.status, "RESUMED");
+    assert.equal(resumeRes.outcomes[0]?.prNumber, 88);
+    assert.equal(pushCalls, 0);
+
+    // 7. Secret redaction when pushExecutor throws and when createPullRequest fails
+    await setupTask("run_dr_pusherr", "tsk_dr_pusherr");
+    const pushErrRes = await publishDraftPullRequests({
+      db,
+      runId: "run_dr_pusherr",
+      githubConfig: GH_CFG,
+      pushExecutor: () => {
+        throw new Error(`git push failed using ${GH_CFG.token}`);
+      },
+      fetchFn: baseFetch,
+    });
+    assert.equal(pushErrRes.failed, 1);
+    assert.equal(JSON.stringify(pushErrRes).includes(GH_CFG.token), false);
+
+    await setupTask("run_dr_prerr", "tsk_dr_prerr");
+    const prErrRes = await publishDraftPullRequests({
+      db,
+      runId: "run_dr_prerr",
+      githubConfig: GH_CFG,
+      pushExecutor: () => {},
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/repos/test-org/test-repo")) {
+          return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+        }
+        if ((init?.method ?? "GET") === "GET" && url.includes("/pulls?")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if ((init?.method ?? "GET") === "POST" && url.endsWith("/pulls")) {
+          return new Response(`Validation failed ${GH_CFG.token}`, { status: 422 });
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+    assert.equal(prErrRes.failed, 1);
+    assert.equal(JSON.stringify(prErrRes).includes(GH_CFG.token), false);
+  } finally {
+    db.close();
+    fs.rmSync(wtBase, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(bareRemote, { recursive: true, force: true });
+  }
+});

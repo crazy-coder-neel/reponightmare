@@ -508,3 +508,68 @@ test("mandatory publishing gates block Sonar ERROR, missing Sonar, failed local 
     fs.rmSync(bareRemote, { recursive: true, force: true });
   }
 });
+
+test("publishApprovedTasks rejects default-branch mismatch and existing PR with mismatched head SHA", async () => {
+  const { repoDir, bareRemote } = initRepoWithBareRemote();
+  const wtBase = fs.mkdtempSync(path.join(os.tmpdir(), "rn-gh-mis-wt-"));
+  const db = openAppDatabase(":memory:");
+
+  try {
+    // 1. Default-branch mismatch throws before processing tasks
+    await assert.rejects(
+      () =>
+        publishApprovedTasks({
+          db,
+          runId: "run_unused",
+          githubConfig: TEST_GH_CONFIG,
+          fetchFn: async () =>
+            new Response(JSON.stringify({ default_branch: "develop" }), { status: 200 }),
+        }),
+      /does not match GitHub default branch/
+    );
+
+    // 2. Existing PR with mismatched head SHA blocks publishing
+    await setupTaskThroughAudit({
+      db,
+      runId: "run_b_prmis",
+      taskId: "tsk_b_prmis",
+      repoDir,
+      wtBase,
+      sonarStatus: "OK",
+    });
+
+    const misRes = await publishApprovedTasks({
+      db,
+      runId: "run_b_prmis",
+      githubConfig: TEST_GH_CONFIG,
+      pushExecutor: () => {},
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/repos/test-org/test-repo")) {
+          return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+        }
+        if (url.includes("/pulls?")) {
+          return new Response(
+            JSON.stringify([
+              {
+                number: 77,
+                html_url: "https://github.com/test-org/test-repo/pull/77",
+                head: { sha: "0000000000000000000000000000000000000000" },
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        throw new Error("Should not create PR when existing PR head SHA mismatches");
+      },
+    });
+    assert.equal(misRes.blocked, 1);
+    assert.equal(misRes.outcomes[0]?.prNumber, 77);
+    assert.ok(misRes.outcomes[0]?.reason?.includes("head SHA"));
+  } finally {
+    db.close();
+    fs.rmSync(wtBase, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(bareRemote, { recursive: true, force: true });
+  }
+});
