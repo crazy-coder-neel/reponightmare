@@ -9,8 +9,13 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "patrol": "node --env-file-if-exists=.env dist/src/cli.js patrol",
+    "patrol:resume": "node --env-file-if-exists=.env dist/src/cli.js patrol:resume",
+    "report": "node --env-file-if-exists=.env dist/src/cli.js report",
+    "status": "node --env-file-if-exists=.env dist/src/cli.js status",
+    "stop": "node --env-file-if-exists=.env dist/src/cli.js stop",
     "test": "tsc && node --test dist/test/*.test.js",
-    "test:coverage": "tsc && node -e \"require('node:fs').mkdirSync('coverage',{recursive:true})\" && node --enable-source-maps --test --experimental-test-coverage --test-coverage-exclude='**/test/**' --test-reporter=lcov --test-reporter-destination=coverage/lcov.info --test-reporter=spec --test-reporter-destination=stdout dist/test/*.test.js",
+    "test:coverage": "tsc && node -e \"require('node:fs').mkdirSync('coverage',{recursive:true})\" && node --enable-source-maps --test --experimental-test-coverage --test-coverage-exclude='**/test/**' --test-coverage-exclude='**/usr/**' --test-coverage-exclude='**/node_modules/**' --test-reporter=lcov --test-reporter-destination=coverage/lcov.info --test-reporter=spec --test-reporter-destination=stdout dist/test/*.test.js",
     "test:ollama": "tsc && node dist/test/omega.ollama.smoke.js",
     "sonar:smoke": "tsc && node --env-file-if-exists=.env dist/test/sonar.live.smoke.js"
   },

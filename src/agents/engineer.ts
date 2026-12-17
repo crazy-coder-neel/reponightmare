@@ -1,7 +1,13 @@
+import os from "node:os";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { agent } from "@future-agi/omega-core";
 import type { OmegaAgent } from "@future-agi/omega-core";
 import { getLatestCheckpoint, saveCheckpoint } from "../db/checkpoints.js";
+import {
+  provisionWorktreeDependencies,
+  type DependencyInstallExecutor,
+} from "../engineer/dependencyCache.js";
 import type { StructuredLogger } from "../logging/logger.js";
 import { OLLAMA_DEFAULT_PROVIDER_ID } from "../omega/provider.js";
 import type { ApprovalStatus, RiskLevel } from "../planner/types.js";
@@ -54,6 +60,9 @@ export interface RunEngineerParams {
   readonly retryFailedTaskIds?: ReadonlySet<string>;
   readonly tirionTimeoutSeconds?: number;
   readonly executor?: TirionExecutor;
+  readonly depsCacheDir?: string;
+  readonly dependencyInstaller?: DependencyInstallExecutor;
+  readonly allowLifecycleScripts?: boolean;
   readonly logger?: StructuredLogger;
   readonly secretsToRedact?: readonly string[];
 }
@@ -225,14 +234,29 @@ export async function runEngineer(params: RunEngineerParams): Promise<EngineerRu
       continue;
     }
 
-    // Check latest checkpoint for crash recovery before retry/execution
+    // Check latest checkpoint for crash recovery before retry/execution:
+    // Any post-Tirion checkpoint (TIRION_DONE, TESTS_PASSED, DRAFT_PR_CREATED, SONAR_PASSED, PR_OPENED)
+    // or VERIFYING/PR_OPENED task status means Engineer already finished for this task.
     const latestCp = getLatestCheckpoint(params.db, task.taskId);
-    if (latestCp && (latestCp.stepName === "TIRION_DONE" || latestCp.stepName === "PR_OPENED")) {
+    const postTirionSteps = new Set([
+      "TIRION_DONE",
+      "TESTS_PASSED",
+      "DRAFT_PR_CREATED",
+      "SONAR_PASSED",
+      "PR_OPENED",
+    ]);
+    if (
+      (latestCp && postTirionSteps.has(latestCp.stepName)) ||
+      task.status === "VERIFYING" ||
+      task.status === "PR_OPENED"
+    ) {
       let state: { worktreePath?: string; commitSha?: string; invocationId?: string } = {};
-      try {
-        state = JSON.parse(latestCp.stateJson) as typeof state;
-      } catch {
-        state = {};
+      if (latestCp) {
+        try {
+          state = JSON.parse(latestCp.stateJson) as typeof state;
+        } catch {
+          state = {};
+        }
       }
       resumed++;
       executed.push({
@@ -338,6 +362,48 @@ export async function runEngineer(params: RunEngineerParams): Promise<EngineerRu
       });
     }
 
+    // Step 1.5: Provision isolated worktree dependencies before Tirion runs
+    try {
+      const prov = await provisionWorktreeDependencies({
+        worktreePath: wt.worktreePath,
+        cacheBaseDir:
+          params.depsCacheDir ?? path.join(os.tmpdir(), "reponightmare-deps-cache"),
+        installExecutor: params.dependencyInstaller,
+        timeoutSeconds: timeoutSec,
+        secretsToRedact: secrets,
+        allowLifecycleScripts: params.allowLifecycleScripts,
+      });
+      if (prov.status === "MISSING_LOCKFILE") {
+        throw new Error(
+          "Missing package-lock.json or npm-shrinkwrap.json in isolated worktree; cannot provision dependencies safely"
+        );
+      }
+    } catch (err) {
+      failed++;
+      const reason = redactString(
+        err instanceof Error ? err.message : String(err),
+        secrets
+      );
+      params.db
+        .prepare(`UPDATE tasks SET status = 'FAILED', updated_at = ? WHERE id = ? AND run_id = ?`)
+        .run(new Date().toISOString(), task.taskId, params.runId);
+      params.logger?.log(
+        "ENGINEER",
+        "ERROR",
+        `Dependency provisioning failed for ${task.taskId}: ${reason}`,
+        { taskId: task.taskId }
+      );
+      executed.push({
+        taskId: task.taskId,
+        status: "FAILED",
+        branchName: task.branchName,
+        worktreePath: wt.worktreePath,
+        resumedFromCheckpoint: false,
+        reason,
+      });
+      continue;
+    }
+
     // Step 2: Invoke Tirion in isolated worktree (no silent retry on failure)
     const prompt = buildTirionPrompt(params.db, task, secrets);
     const tirionRes = await invokeAndRecordTirion({
@@ -352,14 +418,34 @@ export async function runEngineer(params: RunEngineerParams): Promise<EngineerRu
 
     if (tirionRes.exitCode !== 0) {
       failed++;
+      const failureCategory = tirionRes.timedOut
+        ? "TIMEOUT"
+        : /permission|fail-on-ask|denied/i.test(tirionRes.stderr)
+          ? "PERMISSION_DENIED"
+          : "NON_ZERO_EXIT";
+      const stderrSummary = redactString(tirionRes.stderr.trim().slice(-400), secrets);
+      const stdoutSummary = redactString(tirionRes.stdout.trim().slice(-400), secrets);
+      const detail = stderrSummary || stdoutSummary;
+      const reason = tirionRes.timedOut
+        ? `Tirion execution timed out (${failureCategory})${detail ? `: ${detail}` : ""}`
+        : `Tirion exited with code ${tirionRes.exitCode} (${failureCategory})${detail ? `: ${detail}` : ""}`;
+
       params.db
         .prepare(`UPDATE tasks SET status = 'FAILED', updated_at = ? WHERE id = ? AND run_id = ?`)
         .run(new Date().toISOString(), task.taskId, params.runId);
       params.logger?.log(
         "ENGINEER",
         "ERROR",
-        `Tirion failed for ${task.taskId} with exitCode=${tirionRes.exitCode} (timedOut=${tirionRes.timedOut})`,
-        { taskId: task.taskId, meta: { invocationId: tirionRes.invocationId } }
+        `Tirion failed for ${task.taskId}: ${reason}`,
+        {
+          taskId: task.taskId,
+          meta: {
+            invocationId: tirionRes.invocationId,
+            exitCode: tirionRes.exitCode,
+            timedOut: tirionRes.timedOut,
+            failureCategory,
+          },
+        }
       );
       executed.push({
         taskId: task.taskId,
@@ -368,9 +454,7 @@ export async function runEngineer(params: RunEngineerParams): Promise<EngineerRu
         invocationId: tirionRes.invocationId,
         status: "FAILED",
         resumedFromCheckpoint: wt.reusedExisting,
-        reason: tirionRes.timedOut
-          ? "Tirion execution timed out"
-          : `Tirion exited with code ${tirionRes.exitCode}`,
+        reason,
       });
       continue;
     }
