@@ -119,6 +119,72 @@ export function loadSonarConfig(
   return { token, organization, projectKey, hostUrl };
 }
 
+export type SonarSmokeTarget =
+  | { readonly mode: "main_branch"; readonly branchName: string }
+  | { readonly mode: "pull_request"; readonly pullRequest: SonarPullRequestContext }
+  | {
+      readonly mode: "pr_required";
+      readonly branchName: string;
+      readonly baseBranch: string;
+      readonly reason: string;
+    };
+
+export function resolveSonarSmokeTarget(params: {
+  readonly branchName: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): SonarSmokeTarget {
+  const env = params.env ?? process.env;
+  const branchName = params.branchName.trim();
+  const baseBranch = (env.SONAR_PR_BASE ?? env.GITHUB_BASE_BRANCH ?? "main").trim() || "main";
+  const rawPrKey = (env.SONAR_PR_KEY ?? "").trim();
+
+  if (rawPrKey.length > 0) {
+    if (!/^\d+$/.test(rawPrKey)) {
+      throw new Error("SONAR_PR_KEY must be a positive integer Pull Request number");
+    }
+    const key = Number(rawPrKey);
+    if (!Number.isSafeInteger(key) || key <= 0) {
+      throw new Error("SONAR_PR_KEY must be a positive integer Pull Request number");
+    }
+    const prBranch = (env.SONAR_PR_BRANCH ?? branchName).trim();
+    if (prBranch.length === 0 || prBranch === "HEAD") {
+      throw new Error(
+        "SONAR_PR_BRANCH is required when SONAR_PR_KEY is set on a detached HEAD"
+      );
+    }
+    if (prBranch === baseBranch) {
+      throw new Error(
+        `SONAR_PR_BRANCH ('${prBranch}') must differ from base branch ('${baseBranch}')`
+      );
+    }
+    return {
+      mode: "pull_request",
+      pullRequest: {
+        key,
+        branch: prBranch,
+        base: baseBranch,
+      },
+    };
+  }
+
+  if (branchName === baseBranch) {
+    return {
+      mode: "main_branch",
+      branchName,
+    };
+  }
+
+  return {
+    mode: "pr_required",
+    branchName,
+    baseBranch,
+    reason:
+      `SonarQube Cloud Free plan does not allow non-main branch analysis for '${branchName}'. ` +
+      `Open a real GitHub Pull Request against '${baseBranch}' and set SONAR_PR_KEY=<pr-number> ` +
+      `(optional: SONAR_PR_BRANCH, SONAR_PR_BASE) to run PR analysis.`,
+  };
+}
+
 export function buildSonarScannerArgs(params: {
   config: SonarConfig;
   branchName: string;

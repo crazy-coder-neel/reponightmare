@@ -17,6 +17,7 @@ import {
   loadEnvFileIfExists,
   loadSonarConfig,
   parseReportTaskFile,
+  resolveSonarSmokeTarget,
   type SonarConfig,
 } from "../src/sonar/client.js";
 
@@ -507,4 +508,85 @@ test("local Auditor failure skips SonarQube analysis completely", async () => {
     fs.rmSync(wtBase, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
+});
+
+test("resolveSonarSmokeTarget enforces Free-plan PR analysis on non-main branches", () => {
+  // 1. Main branch runs main_branch mode
+  const mainTarget = resolveSonarSmokeTarget({ branchName: "main", env: {} });
+  assert.deepEqual(mainTarget, { mode: "main_branch", branchName: "main" });
+
+  // 2. Non-main branch without SONAR_PR_KEY returns pr_required instead of inventing a PR or running branch analysis
+  const prRequired = resolveSonarSmokeTarget({
+    branchName: "feat/free-plan-pr-workflow",
+    env: {},
+  });
+  assert.equal(prRequired.mode, "pr_required");
+  if (prRequired.mode === "pr_required") {
+    assert.equal(prRequired.branchName, "feat/free-plan-pr-workflow");
+    assert.equal(prRequired.baseBranch, "main");
+    assert.ok(prRequired.reason.includes("SONAR_PR_KEY"));
+  }
+
+  // 3. Explicit SONAR_PR_KEY selects pull_request mode and omits sonar.branch.name
+  const prTarget = resolveSonarSmokeTarget({
+    branchName: "feat/free-plan-pr-workflow",
+    env: { SONAR_PR_KEY: "42" },
+  });
+  assert.deepEqual(prTarget, {
+    mode: "pull_request",
+    pullRequest: {
+      key: 42,
+      branch: "feat/free-plan-pr-workflow",
+      base: "main",
+    },
+  });
+  if (prTarget.mode === "pull_request") {
+    const args = buildSonarScannerArgs({
+      config: TEST_SONAR_CONFIG,
+      branchName: prTarget.pullRequest.branch,
+      commitSha: "abc123",
+      worktreePath: "/tmp/nonexistent",
+      pullRequest: prTarget.pullRequest,
+    });
+    assert.ok(args.includes("-Dsonar.pullrequest.key=42"));
+    assert.ok(args.includes("-Dsonar.pullrequest.branch=feat/free-plan-pr-workflow"));
+    assert.ok(args.includes("-Dsonar.pullrequest.base=main"));
+    assert.equal(args.some((a) => a.startsWith("-Dsonar.branch.name=")), false);
+  }
+
+  // 4. Custom SONAR_PR_BRANCH and SONAR_PR_BASE
+  const customTarget = resolveSonarSmokeTarget({
+    branchName: "HEAD",
+    env: {
+      SONAR_PR_KEY: "77",
+      SONAR_PR_BRANCH: "reponightmare/run1/task1",
+      SONAR_PR_BASE: "develop",
+    },
+  });
+  assert.deepEqual(customTarget, {
+    mode: "pull_request",
+    pullRequest: {
+      key: 77,
+      branch: "reponightmare/run1/task1",
+      base: "develop",
+    },
+  });
+
+  // 5. Rejects invalid PR key, detached HEAD without branch, and branch === base
+  assert.throws(
+    () => resolveSonarSmokeTarget({ branchName: "feat/x", env: { SONAR_PR_KEY: "abc" } }),
+    /SONAR_PR_KEY/
+  );
+  assert.throws(
+    () => resolveSonarSmokeTarget({ branchName: "feat/x", env: { SONAR_PR_KEY: "0" } }),
+    /SONAR_PR_KEY/
+  );
+  assert.throws(
+    () => resolveSonarSmokeTarget({ branchName: "HEAD", env: { SONAR_PR_KEY: "12" } }),
+    /SONAR_PR_BRANCH/
+  );
+  assert.throws(
+    () => resolveSonarSmokeTarget({ branchName: "main", env: { SONAR_PR_KEY: "12" } }),
+    /must differ from base branch/
+  );
 });
