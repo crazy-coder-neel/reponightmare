@@ -147,6 +147,8 @@ export async function findExistingPullRequest(params: {
   })) as Array<{
     number?: number;
     html_url?: string;
+    node_id?: string;
+    draft?: boolean;
     state?: string;
     head?: { ref?: string; sha?: string };
     base?: { ref?: string };
@@ -164,7 +166,53 @@ export async function findExistingPullRequest(params: {
   return {
     prNumber: pr.number,
     prUrl: pr.html_url,
+    nodeId: typeof pr.node_id === "string" ? pr.node_id : undefined,
+    isDraft: Boolean(pr.draft),
     branchName: pr.head?.ref ?? params.branchName,
+    baseBranch: pr.base?.ref ?? params.config.baseBranch,
+    headSha: pr.head?.sha ?? "",
+    state: pr.state ?? "open",
+    alreadyExisted: true,
+  };
+}
+
+export async function getPullRequest(params: {
+  config: GitHubConfig;
+  prNumber: number;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  secretsToRedact?: readonly string[];
+}): Promise<PullRequestInfo> {
+  const fetchFn = params.fetchFn ?? fetch;
+  const url = `${params.config.apiUrl}/repos/${params.config.owner}/${params.config.repo}/pulls/${params.prNumber}`;
+
+  const pr = (await fetchGitHubJson({
+    url,
+    method: "GET",
+    token: params.config.token,
+    fetchFn,
+    timeoutMs: params.timeoutMs ?? 15_000,
+    secretsToRedact: params.secretsToRedact ?? [],
+  })) as {
+    number?: number;
+    html_url?: string;
+    node_id?: string;
+    draft?: boolean;
+    state?: string;
+    head?: { ref?: string; sha?: string };
+    base?: { ref?: string };
+  };
+
+  if (!pr || typeof pr.number !== "number" || typeof pr.html_url !== "string") {
+    throw new Error("Malformed GitHub pull request response");
+  }
+
+  return {
+    prNumber: pr.number,
+    prUrl: pr.html_url,
+    nodeId: typeof pr.node_id === "string" ? pr.node_id : undefined,
+    isDraft: Boolean(pr.draft),
+    branchName: pr.head?.ref ?? "",
     baseBranch: pr.base?.ref ?? params.config.baseBranch,
     headSha: pr.head?.sha ?? "",
     state: pr.state ?? "open",
@@ -178,6 +226,7 @@ export async function createPullRequest(params: {
   body: string;
   headBranch: string;
   baseBranch: string;
+  draft?: boolean;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
   secretsToRedact?: readonly string[];
@@ -195,6 +244,7 @@ export async function createPullRequest(params: {
       body: redactString(params.body, secrets),
       head: params.headBranch,
       base: params.baseBranch,
+      ...(params.draft !== undefined ? { draft: params.draft } : {}),
     },
     fetchFn,
     timeoutMs: params.timeoutMs ?? 15_000,
@@ -202,6 +252,8 @@ export async function createPullRequest(params: {
   })) as {
     number?: number;
     html_url?: string;
+    node_id?: string;
+    draft?: boolean;
     state?: string;
     head?: { ref?: string; sha?: string };
     base?: { ref?: string };
@@ -214,10 +266,56 @@ export async function createPullRequest(params: {
   return {
     prNumber: payload.number,
     prUrl: payload.html_url,
+    nodeId: typeof payload.node_id === "string" ? payload.node_id : undefined,
+    isDraft: Boolean(payload.draft),
     branchName: payload.head?.ref ?? params.headBranch,
     baseBranch: payload.base?.ref ?? params.baseBranch,
     headSha: payload.head?.sha ?? "",
     state: payload.state ?? "open",
     alreadyExisted: false,
   };
+}
+
+export async function markPullRequestReadyForReview(params: {
+  config: GitHubConfig;
+  nodeId: string;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  secretsToRedact?: readonly string[];
+}): Promise<{ isDraft: boolean }> {
+  const fetchFn = params.fetchFn ?? fetch;
+  const secrets = [params.config.token, ...(params.secretsToRedact ?? [])];
+  const graphqlUrl = `${params.config.apiUrl}/graphql`;
+
+  const payload = (await fetchGitHubJson({
+    url: graphqlUrl,
+    method: "POST",
+    token: params.config.token,
+    body: {
+      query: `mutation($pullRequestId: ID!) {
+        markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) {
+          pullRequest { id isDraft }
+        }
+      }`,
+      variables: { pullRequestId: params.nodeId },
+    },
+    fetchFn,
+    timeoutMs: params.timeoutMs ?? 15_000,
+    secretsToRedact: secrets,
+  })) as {
+    data?: { markPullRequestReadyForReview?: { pullRequest?: { isDraft?: boolean } } };
+    errors?: Array<{ message?: string }>;
+  };
+
+  if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+    const msg = payload.errors.map((e) => e.message ?? "GraphQL error").join("; ");
+    throw new Error(redactString(`GitHub GraphQL error: ${msg}`, secrets));
+  }
+
+  const prNode = payload.data?.markPullRequestReadyForReview?.pullRequest;
+  if (!prNode || typeof prNode.isDraft !== "boolean") {
+    throw new Error("Malformed GitHub markPullRequestReadyForReview response");
+  }
+
+  return { isDraft: prNode.isDraft };
 }

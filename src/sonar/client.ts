@@ -28,11 +28,18 @@ export interface SonarQualityGateCondition {
   readonly actualValue?: string;
 }
 
+export interface SonarPullRequestContext {
+  readonly key: number;
+  readonly branch: string;
+  readonly base: string;
+}
+
 export interface SonarAnalysisResult {
   readonly ceTaskId: string;
   readonly analysisId: string;
   readonly projectKey: string;
   readonly branchName: string;
+  readonly prNumber?: number;
   readonly gateStatus: "OK" | "WARN" | "ERROR" | "NONE";
   readonly passed: boolean;
   readonly conditions: readonly SonarQualityGateCondition[];
@@ -118,15 +125,25 @@ export function buildSonarScannerArgs(params: {
   commitSha: string;
   worktreePath: string;
   workingDir?: string;
+  pullRequest?: SonarPullRequestContext;
 }): string[] {
   const args = [
     `-Dsonar.host.url=${params.config.hostUrl}`,
     `-Dsonar.organization=${params.config.organization}`,
     `-Dsonar.projectKey=${params.config.projectKey}`,
-    `-Dsonar.branch.name=${params.branchName}`,
     `-Dsonar.scm.revision=${params.commitSha}`,
     `-Dsonar.projectBaseDir=${params.worktreePath}`,
   ];
+
+  if (params.pullRequest) {
+    args.push(
+      `-Dsonar.pullrequest.key=${params.pullRequest.key}`,
+      `-Dsonar.pullrequest.branch=${params.pullRequest.branch}`,
+      `-Dsonar.pullrequest.base=${params.pullRequest.base}`
+    );
+  } else {
+    args.push(`-Dsonar.branch.name=${params.branchName}`);
+  }
 
   if (params.workingDir) {
     args.push(`-Dsonar.working.directory=${params.workingDir}`);
